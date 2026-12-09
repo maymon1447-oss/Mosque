@@ -139,7 +139,7 @@ jobs:
 
                   static boolean su(String cmd) {
                       try {
-                          Process pr = new ProcessBuilder("su","-c",cmd).redirectErrorStream(true).start();
+                          java.lang.Process pr = new ProcessBuilder("su","-c",cmd).redirectErrorStream(true).start();
                           return pr.waitFor() == 0;
                       } catch (Throwable t) { return false; }
                   }
@@ -148,7 +148,7 @@ jobs:
                       if (Build.VERSION.SDK_INT >= 26) {
                           try {
                               TelephonyManager tm = (TelephonyManager) c.getSystemService(Context.TELEPHONY_SERVICE);
-                              return tm.isDataEnabled();
+                              return (Boolean) TelephonyManager.class.getMethod("isDataEnabled").invoke(tm);
                           } catch (Throwable ignored) {}
                       }
                       return null;
