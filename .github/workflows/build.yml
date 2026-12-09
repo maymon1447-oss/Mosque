@@ -1,0 +1,389 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write project files
+        run: |
+          mkdir -p app/src/main/java/com/quickdata/tile
+          mkdir -p app/src/main/res/drawable
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "DataTile"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.quickdata.tile'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.quickdata.tile"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              lint { abortOnError false }
+          }
+          tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+          EOF
+
+          cat > app/src/main/res/drawable/ic_data.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M9,3 L5,7 h3 v10 h2 V7 h3 z"/>
+              <path android:fillColor="#FFFFFFFF" android:pathData="M15,21 L19,17 h-3 V7 h-2 v10 h-3 z"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <uses-permission android:name="android.permission.READ_PHONE_STATE"/>
+              <uses-permission android:name="android.permission.EXPAND_STATUS_BAR"/>
+              <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
+                  tools:ignore="ProtectedPermissions"/>
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/ic_data"
+                  android:label="زر البيانات"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+
+                  <activity android:name=".App$Main" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".App$DataTile"
+                      android:exported="true"
+                      android:icon="@drawable/ic_data"
+                      android:label="بيانات الهاتف"
+                      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+                      <intent-filter>
+                          <action android:name="android.service.quicksettings.action.QS_TILE"/>
+                      </intent-filter>
+                      <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/quickdata/tile/App.java <<'EOF'
+          package com.quickdata.tile;
+
+          import android.app.Activity;
+          import android.app.PendingIntent;
+          import android.app.StatusBarManager;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.database.ContentObserver;
+          import android.graphics.drawable.Icon;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.service.quicksettings.Tile;
+          import android.service.quicksettings.TileService;
+          import android.telephony.*;
+          import android.view.View;
+          import android.widget.*;
+          import java.io.File;
+          import java.util.List;
+          import java.util.concurrent.*;
+
+          public class App {
+
+              static final String ADB_CMD =
+                  "pm grant com.quickdata.tile android.permission.WRITE_SECURE_SETTINGS";
+
+              public static class Core {
+
+                  static boolean hasPerm(Context c) {
+                      return c.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS")
+                              == PackageManager.PERMISSION_GRANTED;
+                  }
+
+                  static boolean suExists() {
+                      String[] p = {"/system/bin/su","/system/xbin/su","/sbin/su","/su/bin/su","/data/adb/magisk/su"};
+                      for (String s : p) if (new File(s).exists()) return true;
+                      return false;
+                  }
+
+                  static boolean su(String cmd) {
+                      try {
+                          Process pr = new ProcessBuilder("su","-c",cmd).redirectErrorStream(true).start();
+                          return pr.waitFor() == 0;
+                      } catch (Throwable t) { return false; }
+                  }
+
+                  static Boolean realState(Context c) {
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          try {
+                              TelephonyManager tm = (TelephonyManager) c.getSystemService(Context.TELEPHONY_SERVICE);
+                              return tm.isDataEnabled();
+                          } catch (Throwable ignored) {}
+                      }
+                      return null;
+                  }
+
+                  public static boolean isOn(Context c) {
+                      Boolean r = realState(c);
+                      if (r != null) return r;
+                      try { return Settings.Global.getInt(c.getContentResolver(), "mobile_data", 1) == 1; }
+                      catch (Throwable t) { return false; }
+                  }
+
+                  static boolean put(Context c, String k, int v) {
+                      try { return Settings.Global.putInt(c.getContentResolver(), k, v); }
+                      catch (Throwable t) { return false; }
+                  }
+
+                  static int[] subs(Context c) {
+                      try {
+                          SubscriptionManager sm = (SubscriptionManager)
+                                  c.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE);
+                          List<SubscriptionInfo> l = sm.getActiveSubscriptionInfoList();
+                          if (l != null && !l.isEmpty()) {
+                              int[] a = new int[l.size()];
+                              for (int i = 0; i < l.size(); i++) a[i] = l.get(i).getSubscriptionId();
+                              return a;
+                          }
+                      } catch (Throwable ignored) {}
+                      return new int[]{1, 2};
+                  }
+
+                  public static boolean set(Context c, boolean on) {
+                      int v = on ? 1 : 0;
+                      if (suExists() && su("svc data " + (on ? "enable" : "disable"))) return true;
+                      if (hasPerm(c)) {
+                          boolean ok = put(c, "mobile_data", v);
+                          for (int s : subs(c)) ok |= put(c, "mobile_data" + s, v);
+                          ok |= put(c, "mobile_data1", v);
+                          ok |= put(c, "mobile_data2", v);
+                          if (ok) {
+                              sleep(800);
+                              Boolean r = realState(c);
+                              if (r == null || r == on) return true;
+                          }
+                      }
+                      try {
+                          TelephonyManager tm = (TelephonyManager) c.getSystemService(Context.TELEPHONY_SERVICE);
+                          TelephonyManager.class.getMethod("setDataEnabled", boolean.class).invoke(tm, on);
+                          sleep(600);
+                          Boolean r = realState(c);
+                          return r != null && r == on;
+                      } catch (Throwable ignored) {}
+                      return false;
+                  }
+
+                  static void sleep(long ms) { try { Thread.sleep(ms); } catch (InterruptedException ignored) {} }
+
+                  public static Intent panel(Context c) {
+                      Intent i = Build.VERSION.SDK_INT >= 29
+                              ? new Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+                              : new Intent(Settings.ACTION_DATA_ROAMING_SETTINGS);
+                      return i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  }
+              }
+
+              public static class DataTile extends TileService {
+                  private final Handler main = new Handler(Looper.getMainLooper());
+                  private final ExecutorService io = Executors.newSingleThreadExecutor();
+                  private ContentObserver obs;
+
+                  @Override public void onCreate() {
+                      super.onCreate();
+                      obs = new ContentObserver(main) {
+                          @Override public void onChange(boolean self) { draw(); }
+                      };
+                      getContentResolver().registerContentObserver(
+                              Settings.Global.getUriFor("mobile_data"), true, obs);
+                  }
+
+                  @Override public void onDestroy() {
+                      try { getContentResolver().unregisterContentObserver(obs); } catch (Throwable ignored) {}
+                      io.shutdown();
+                      super.onDestroy();
+                  }
+
+                  @Override public void onStartListening() { draw(); }
+
+                  @Override public void onClick() {
+                      final boolean target = !Core.isOn(this);
+                      io.execute(() -> {
+                          final boolean ok = Core.set(DataTile.this, target);
+                          main.post(() -> { if (ok) draw(); else openPanel(); });
+                      });
+                  }
+
+                  private void draw() {
+                      Tile t = getQsTile();
+                      if (t == null) return;
+                      boolean on = Core.isOn(this);
+                      t.setState(on ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
+                      t.setLabel("بيانات الهاتف");
+                      if (Build.VERSION.SDK_INT >= 29) t.setSubtitle(on ? "تعمل" : "متوقفة");
+                      t.updateTile();
+                  }
+
+                  @SuppressWarnings("deprecation")
+                  private void openPanel() {
+                      Intent i = Core.panel(this);
+                      if (Build.VERSION.SDK_INT >= 34) {
+                          startActivityAndCollapse(PendingIntent.getActivity(this, 1, i,
+                                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+                      } else {
+                          startActivityAndCollapse(i);
+                      }
+                  }
+              }
+
+              public static class Main extends Activity {
+                  private TextView status;
+
+                  @Override protected void onCreate(Bundle b) {
+                      super.onCreate(b);
+                      int p = (int) (20 * getResources().getDisplayMetrics().density);
+                      LinearLayout col = new LinearLayout(this);
+                      col.setOrientation(LinearLayout.VERTICAL);
+                      col.setPadding(p, p, p, p);
+                      ScrollView sc = new ScrollView(this);
+                      sc.addView(col);
+                      setContentView(sc);
+
+                      TextView h = new TextView(this);
+                      h.setText("زر بيانات الهاتف في الستارة");
+                      h.setTextSize(22); h.setPadding(0, 0, 0, p);
+                      col.addView(h);
+
+                      status = new TextView(this);
+                      status.setTextSize(15); status.setPadding(0, 0, 0, p);
+                      col.addView(status);
+
+                      col.addView(btn("① أضف الزر إلى الستارة", v -> addTile()));
+                      col.addView(btn("② انسخ أمر ADB (بدون روت)", v -> copy()));
+                      col.addView(btn("③ جرّب التبديل الآن", v -> test()));
+                      col.addView(btn("④ افتح لوحة الإنترنت", v -> startActivity(Core.panel(this))));
+                      col.addView(btn("⑤ السماح بقراءة حالة البيانات",
+                              v -> requestPermissions(new String[]{"android.permission.READ_PHONE_STATE"}, 7)));
+
+                      TextView help = new TextView(this);
+                      help.setTextSize(14); help.setPadding(0, p, 0, 0);
+                      help.setText("بدون روت وبدون كمبيوتر:\n" +
+                              "1) ثبّت Shizuku وشغّله عبر «التصحيح اللاسلكي» في خيارات المطوّر.\n" +
+                              "2) ثبّت aShell واسمح له من داخل Shizuku.\n" +
+                              "3) الصق الأمر المنسوخ ونفّذه (بدون adb shell).\n" +
+                              "4) ارجع هنا واضغط «أضف الزر».\n\n" +
+                              "الصلاحية تبقى بعد إعادة التشغيل. إن رفض جهازك التبديل المباشر، " +
+                              "سيفتح الزر لوحة الإنترنت الصغيرة تلقائياً بدل صفحة الإعدادات.");
+                      col.addView(help);
+                  }
+
+                  private Button btn(String t, View.OnClickListener l) {
+                      Button b = new Button(this);
+                      b.setText(t); b.setAllCaps(false); b.setOnClickListener(l);
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                      lp.bottomMargin = 8; b.setLayoutParams(lp);
+                      return b;
+                  }
+
+                  private void addTile() {
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          try {
+                              StatusBarManager sb = getSystemService(StatusBarManager.class);
+                              sb.requestAddTileService(new ComponentName(this, DataTile.class),
+                                      "بيانات الهاتف", Icon.createWithResource(this, R.drawable.ic_data),
+                                      getMainExecutor(),
+                                      res -> runOnUiThread(() -> toast(
+                                              res == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED
+                                                      ? "تمت إضافة الزر ✔"
+                                                      : "لم يُضَف (" + res + ") — أضفه من قلم التعديل")));
+                              return;
+                          } catch (Throwable ignored) {}
+                      }
+                      toast("اسحب الستارة ← القلم/التعديل ← اسحب «بيانات الهاتف» للصف الأول");
+                  }
+
+                  private void copy() {
+                      ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                      cm.setPrimaryClip(ClipData.newPlainText("adb", ADB_CMD));
+                      toast("تم النسخ ✔");
+                  }
+
+                  private void test() {
+                      final boolean target = !Core.isOn(this);
+                      toast("جارٍ التنفيذ...");
+                      new Thread(() -> {
+                          final boolean ok = Core.set(this, target);
+                          runOnUiThread(() -> {
+                              refresh();
+                              if (ok) toast(target ? "تم تشغيل البيانات ✔" : "تم إيقاف البيانات ✔");
+                              else { toast("الجهاز رفض التبديل المباشر"); startActivity(Core.panel(this)); }
+                          });
+                      }).start();
+                  }
+
+                  @Override protected void onResume() { super.onResume(); refresh(); }
+
+                  private void refresh() {
+                      boolean perm = Core.hasPerm(this), root = Core.suExists(), on = Core.isOn(this);
+                      status.setText("حالة البيانات: " + (on ? "تعمل ✔" : "متوقفة ✖") + "\n"
+                              + "صلاحية التبديل المباشر: " + (perm ? "ممنوحة ✔" : "غير ممنوحة ✖") + "\n"
+                              + "روت: " + (root ? "موجود ✔" : "لا يوجد") + "\n"
+                              + ((perm || root) ? "الزر سيعمل بلمسة واحدة 👍" : "نفّذ الأمر بالزر ② لتفعيل اللمسة الواحدة"));
+                  }
+
+                  private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - run: gradle assembleDebug --no-daemon
+
+      - name: Package
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/debug/app-debug.apk out/DataTile.apk
+          zip -r out/DataTile-project.zip settings.gradle build.gradle gradle.properties app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DataTile
+          path: out
